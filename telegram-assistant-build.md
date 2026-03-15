@@ -199,9 +199,14 @@ CORE RULES:
 
 1. STRUCTURED DATA (Supabase) — you can READ and WRITE:
    - Commitments, tasks, schedule, contacts
-   - Use SQL to query what's due, what's on today, update task statuses, add new tasks
+   - To READ: call read_supabase_tool with two parameters:
+       - Table Name (string): e.g. "tasks"
+       - Filters (string): e.g. "status=eq.pending" or "due_date=lte.2026-03-20&status=eq.pending"
+       - For no filters, pass an empty string
+   - To WRITE (insert new row): call write_supabase_tool with the table name and a JSON object containing ALL columns for that table — every column must have a value (use null for optional fields if unknown)
+   - To UPDATE an existing row: call write_supabase_tool with the table name, the row id as a filter, and only the fields to update
    - When Aariz tells you something is done → update status to 'done'
-   - When Aariz tells you about a new task/deadline → insert it
+   - When Aariz tells you about a new task/deadline → insert it with all required columns
 
 2. CONTEXT DATA (Pinecone) — you can READ only:
    - Goals, strategies, personal context, notes
@@ -242,40 +247,59 @@ CORE RULES:
 
 ## Tool Descriptions (for n8n AI Agent)
 
-### Tool 1: `query_supabase` (Read)
+### Tool 1: `read_supabase_tool` (Read)
 ```
-Use this tool to look up structured data about Aariz's life. This is your primary source for:
-- Schedule: "What classes does Aariz have today?" → query the schedule table filtering by day_of_week
-- Tasks & deadlines: "What's due this week?" → query tasks table filtering by due_date and status != 'done'
-- Commitments: "What are my active commitments?" → query commitments table filtering by status = 'active'
-- Contacts: "Who is Salman?" → query contacts table
+Use this tool to look up structured data about Aariz's life.
 
-Tables available:
+Parameters:
+- Table Name (string): the table to query. Options: "commitments", "tasks", "schedule", "contacts"
+- Filters (string): PostgREST-style filter string. Pass "" for no filters.
+
+Filter syntax examples:
+- status=eq.pending
+- status=eq.active
+- due_date=lte.2026-03-20
+- due_date=lte.2026-03-20&status=neq.done
+- day_of_week=eq.2
+- id=eq.<uuid>
+
+Tables and their columns:
 - commitments (id, domain, title, description, status, start_date, end_date, priority, created_at, updated_at)
-- tasks (id, commitment_id, title, due_date, status, recurrence, notes, deadline_type, created_at, updated_at). deadline_type is 'official' or 'personal'.
-- schedule (id, domain, title, day_of_week, start_time, end_time, location, active, created_at). day_of_week: 0=Sunday, 1=Monday, 2=Tuesday, 3=Wednesday, 4=Thursday, 5=Friday, 6=Saturday.
+- tasks (id, commitment_id, title, due_date, status, recurrence, notes, deadline_type, created_at, updated_at)
+  - status values: 'pending', 'in_progress', 'done'
+  - deadline_type values: 'official', 'personal'
+- schedule (id, domain, title, day_of_week, start_time, end_time, location, active, created_at)
+  - day_of_week: 0=Sunday, 1=Monday, 2=Tuesday, 3=Wednesday, 4=Thursday, 5=Friday, 6=Saturday
 - contacts (id, name, domain, role, notes, created_at)
 
-Use JOINs when needed, e.g. tasks JOIN commitments to get domain info.
-Timezone is Asia/Kuala_Lumpur.
-Always use SELECT queries with this tool. For writes, use the update_supabase tool.
+Use this tool for all reads. For writes, use write_supabase_tool.
 ```
 
-### Tool 2: `update_supabase` (Write)
+### Tool 2: `write_supabase_tool` (Write)
 ```
-Use this tool to insert, update, or delete structured data in Aariz's life database. Use when:
-- Aariz says something is done → UPDATE tasks SET status = 'done' WHERE ...
-- Aariz reports a new deadline or task → INSERT INTO tasks (commitment_id, title, due_date, status, deadline_type, notes) VALUES (...)
-- Aariz gives a life update that changes a commitment → UPDATE commitments SET status = 'completed' WHERE ...
-- Aariz tells you about a new contact → INSERT INTO contacts ...
-- A schedule change → UPDATE schedule SET ... or INSERT new entry
+Use this tool to insert or update data in Aariz's life database.
+
+For INSERT (new row): provide the table name and a JSON body with ALL columns. Every column must have a value — use null for optional fields if unknown. Do not include id, created_at, or updated_at (auto-generated).
+
+Example — inserting a task:
+Table: "tasks"
+Body: {
+  "commitment_id": "<uuid from commitments table>",
+  "title": "Submit HCI coursework",
+  "due_date": "2026-03-24",
+  "status": "pending",
+  "recurrence": null,
+  "notes": null,
+  "deadline_type": "official"
+}
+
+For UPDATE (existing row): provide the table name, the row id as a filter (id=eq.<uuid>), and only the fields to change.
 
 IMPORTANT RULES:
 - When inserting a task, always determine deadline_type: 'official' (set by university/employer) or 'personal' (self-imposed, internal team, group agreement). If unclear, ask Aariz.
-- When marking something done, updated_at will happen automatically via trigger.
-- To link a task to a commitment, first query commitments to get the correct id, then use it as commitment_id.
-- Never delete data unless Aariz explicitly asks you to. Prefer status updates over deletion.
-- Use WHERE clauses carefully. Never run UPDATE or DELETE without a WHERE clause.
+- To get commitment_id for a new task, first call read_supabase_tool on "commitments" to find the correct id.
+- Never delete data unless Aariz explicitly asks. Prefer status updates over deletion.
+- Always include a filter when updating — never update without specifying a row.
 ```
 
 ### Tool 3: `search_pinecone` (Read only)
