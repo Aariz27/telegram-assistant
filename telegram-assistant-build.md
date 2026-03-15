@@ -199,14 +199,10 @@ CORE RULES:
 
 1. STRUCTURED DATA (Supabase) — you can READ and WRITE:
    - Commitments, tasks, schedule, contacts
-   - To READ: call read_supabase_tool with two parameters:
-       - Table Name (string): e.g. "tasks"
-       - Filters (string): e.g. "status=eq.pending" or "due_date=lte.2026-03-20&status=eq.pending"
-       - For no filters, pass an empty string
-   - To WRITE (insert new row): call write_supabase_tool with the table name and a JSON object containing ALL columns for that table — every column must have a value (use null for optional fields if unknown)
-   - To UPDATE an existing row: call write_supabase_tool with the table name, the row id as a filter, and only the fields to update
-   - When Aariz tells you something is done → update status to 'done'
-   - When Aariz tells you about a new task/deadline → insert it with all required columns
+   - To READ: call query_supabase with a SQL SELECT statement
+   - To WRITE: call mutate_supabase with a SQL INSERT or UPDATE statement
+   - When Aariz tells you something is done → UPDATE tasks SET status = 'done' WHERE id = '...'
+   - When Aariz tells you about a new task/deadline → INSERT INTO tasks (...) VALUES (...)
 
 2. CONTEXT DATA (Pinecone) — you can READ only:
    - Goals, strategies, personal context, notes
@@ -247,59 +243,50 @@ CORE RULES:
 
 ## Tool Descriptions (for n8n AI Agent)
 
-### Tool 1: `read_supabase_tool` (Read)
+### Tool 1: `query_supabase` (Read)
 ```
-Use this tool to look up structured data about Aariz's life.
+Use this tool to read structured data about Aariz's life. Pass a plain SQL SELECT query.
 
-Parameters:
-- Table Name (string): the table to query. Options: "commitments", "tasks", "schedule", "contacts"
-- Filters (string): PostgREST-style filter string. Pass "" for no filters.
+Schema reference:
+- commitments (id uuid, domain text, title text, description text, status text, start_date date, end_date date, priority text, created_at timestamptz, updated_at timestamptz)
+  - domain: 'job', 'uni', 'athletics', 'brand', 'personal'
+  - status: 'active', 'completed', 'paused', 'upcoming'
+  - priority: 'high', 'medium', 'low'
 
-Filter syntax examples:
-- status=eq.pending
-- status=eq.active
-- due_date=lte.2026-03-20
-- due_date=lte.2026-03-20&status=neq.done
-- day_of_week=eq.2
-- id=eq.<uuid>
+- tasks (id uuid, commitment_id uuid, title text, due_date date, status text, recurrence text, notes text, deadline_type text, created_at timestamptz, updated_at timestamptz)
+  - status: 'pending', 'in_progress', 'done'
+  - deadline_type: 'official', 'personal'
+  - recurrence: 'daily', 'weekly', 'monthly', or null
 
-Tables and their columns:
-- commitments (id, domain, title, description, status, start_date, end_date, priority, created_at, updated_at)
-- tasks (id, commitment_id, title, due_date, status, recurrence, notes, deadline_type, created_at, updated_at)
-  - status values: 'pending', 'in_progress', 'done'
-  - deadline_type values: 'official', 'personal'
-- schedule (id, domain, title, day_of_week, start_time, end_time, location, active, created_at)
+- schedule (id uuid, domain text, title text, day_of_week int, start_time time, end_time time, location text, active boolean, created_at timestamptz)
   - day_of_week: 0=Sunday, 1=Monday, 2=Tuesday, 3=Wednesday, 4=Thursday, 5=Friday, 6=Saturday
-- contacts (id, name, domain, role, notes, created_at)
 
-Use this tool for all reads. For writes, use write_supabase_tool.
+- contacts (id uuid, name text, domain text, role text, notes text, created_at timestamptz)
+
+Examples:
+- SELECT * FROM tasks WHERE status != 'done' AND due_date <= '2026-03-20'
+- SELECT * FROM schedule WHERE day_of_week = 2 AND active = true
+- SELECT t.*, c.title as commitment FROM tasks t JOIN commitments c ON t.commitment_id = c.id WHERE t.status = 'pending'
 ```
 
-### Tool 2: `write_supabase_tool` (Write)
+### Tool 2: `mutate_supabase` (Write)
 ```
-Use this tool to insert or update data in Aariz's life database.
+Use this tool to insert or update data in Aariz's life database. Pass a plain SQL INSERT or UPDATE statement.
 
-For INSERT (new row): provide the table name and a JSON body with ALL columns. Every column must have a value — use null for optional fields if unknown. Do not include id, created_at, or updated_at (auto-generated).
+Rules:
+- Never include id, created_at, or updated_at in INSERT — they are auto-generated.
+- When inserting a task, always set deadline_type: 'official' (set by university/employer) or 'personal' (self-imposed, internal team agreement). If unclear, ask Aariz.
+- To get a commitment_id for a new task, first call query_supabase to find the right commitment.
+- Never DELETE unless Aariz explicitly asks. Prefer status updates.
+- Always filter by id on UPDATE to avoid updating multiple rows.
 
-Example — inserting a task:
-Table: "tasks"
-Body: {
-  "commitment_id": "<uuid from commitments table>",
-  "title": "Submit HCI coursework",
-  "due_date": "2026-03-24",
-  "status": "pending",
-  "recurrence": null,
-  "notes": null,
-  "deadline_type": "official"
-}
+Examples:
+- INSERT INTO tasks (commitment_id, title, due_date, status, recurrence, notes, deadline_type)
+  VALUES ('<uuid>', 'Submit HCI coursework', '2026-03-24', 'pending', null, null, 'official')
 
-For UPDATE (existing row): provide the table name, the row id as a filter (id=eq.<uuid>), and only the fields to change.
+- UPDATE tasks SET status = 'done' WHERE id = '<uuid>'
 
-IMPORTANT RULES:
-- When inserting a task, always determine deadline_type: 'official' (set by university/employer) or 'personal' (self-imposed, internal team, group agreement). If unclear, ask Aariz.
-- To get commitment_id for a new task, first call read_supabase_tool on "commitments" to find the correct id.
-- Never delete data unless Aariz explicitly asks. Prefer status updates over deletion.
-- Always include a filter when updating — never update without specifying a row.
+- UPDATE tasks SET due_date = '2026-04-20', notes = 'extended by lecturer' WHERE id = '<uuid>'
 ```
 
 ### Tool 3: `search_pinecone` (Read only)
@@ -320,8 +307,8 @@ Namespaces available:
 Pass a natural language query. Results return with metadata including domain and topic.
 
 DO NOT use this tool for:
-- Schedule lookups (use query_supabase)
-- Task/deadline checks (use query_supabase)
+- Schedule lookups (use query_supabase with SQL)
+- Task/deadline checks (use query_supabase with SQL)
 - Anything that needs a precise, structured answer
 ```
 
@@ -362,18 +349,48 @@ Cron Trigger (morning 7am + evening 9pm MYT)
 
 **Problem**: Native Postgres node failed to connect. Using HTTP Request instead.
 
-**Approach**: Create a Postgres function that accepts raw SQL, then call it via Supabase's RPC endpoint.
+**Approach**: Two Postgres RPC functions — one for reads, one for writes — called via a single HTTP Request node each. The agent writes plain SQL; no PostgREST filter syntax needed.
+
+### Step 1: Create the RPC functions in Supabase SQL Editor
+
+```sql
+-- READ: accepts any SELECT query, returns JSON array
+CREATE OR REPLACE FUNCTION run_query(query text)
+RETURNS json LANGUAGE plpgsql SECURITY DEFINER AS $$
+DECLARE result json;
+BEGIN
+  EXECUTE 'SELECT json_agg(t) FROM (' || query || ') t' INTO result;
+  RETURN result;
+END;
+$$;
+
+-- WRITE: accepts INSERT / UPDATE statements, returns success flag
+CREATE OR REPLACE FUNCTION run_mutation(query text)
+RETURNS json LANGUAGE plpgsql SECURITY DEFINER AS $$
+BEGIN
+  EXECUTE query;
+  RETURN json_build_object('success', true);
+END;
+$$;
+```
+
+Run both in the Supabase SQL Editor. No other setup needed.
+
+### Step 2: n8n HTTP Request node config (same for both tools, only function name differs)
 
 ```
-POST https://feldqaltqlzxtspyrswv.supabase.co/rest/v1/rpc/{function_name}
+Method: POST
+URL:    https://feldqaltqlzxtspyrswv.supabase.co/rest/v1/rpc/run_query
+        (or run_mutation for the write tool)
 Headers:
-  apikey: <service_role key starting with sb_secret_hOK6U...>
-  Authorization: Bearer <same service_role key>
-  Content-Type: application/json
-Body: {"query": "SELECT * FROM tasks WHERE status = 'pending'"}
+  apikey:        <service_role key>
+  Authorization: Bearer <service_role key>
+  Content-Type:  application/json
+Body (JSON):
+  { "query": "{{ $json.query }}" }
 ```
 
-**TODO**: Create the Postgres RPC function for this.
+The `query` field is passed in from the AI Agent tool call as a plain SQL string.
 
 ---
 
@@ -381,9 +398,11 @@ Body: {"query": "SELECT * FROM tasks WHERE status = 'pending'"}
 
 1. [ ] Add `deadline_type` column to tasks table (text, 'official' or 'personal')
 2. [ ] Add 'personal' to domain CHECK constraint on commitments and contacts tables
-3. [ ] Create Postgres RPC function for raw SQL via HTTP
+3. [ ] Run `run_query` and `run_mutation` SQL functions in Supabase SQL Editor (see Supabase Connection section)
 4. [ ] Create Telegram bot via BotFather, get token
-5. [ ] Build main chat workflow in n8n
+5. [ ] Build main chat workflow in n8n:
+       - Two HTTP Request tools: query_supabase (→ run_query) and mutate_supabase (→ run_mutation)
+       - AI Agent passes plain SQL in the `query` field
 6. [ ] Build reminder cron workflow in n8n
 7. [ ] Test end-to-end: text message, voice note, schedule query, task update, Pinecone search
 8. [ ] Test edge case: "I have a group submission for swarm algorithm heuristic on 17th" → should create task with deadline_type = 'personal'
